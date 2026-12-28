@@ -3,10 +3,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 import logging
+import threading
 
 from sqlalchemy.exc import DatabaseError, IntegrityError
 from sqlalchemy.orm import Mapped, mapped_column, reconstructor, relationship
 
+from carconnectivity.observable import Observable
 from carconnectivity.vehicle import GenericVehicle, ElectricVehicle
 
 from carconnectivity_plugins.database.agents.base_agent import BaseAgent
@@ -116,6 +118,11 @@ class Vehicle(Base):
         if self.agents:
             raise ValueError("Can only connect once! Vehicle already connected with database model")
         vin: str = self.vin
+        self._database_plugin: Plugin = database_plugin
+        self._session_factory: scoped_session[Session] = session_factory
+        self._carconnectivity_vehicle: GenericVehicle = carconnectivity_vehicle
+        self._connected_drives: set[str] = set()
+        self._drive_connect_lock = threading.Lock()
 
         with session_factory() as session:
             if carconnectivity_vehicle.name.enabled and self.name != carconnectivity_vehicle.name.value:
@@ -133,27 +140,7 @@ class Vehicle(Base):
                 self.license_plate = carconnectivity_vehicle.license_plate.value
             session.commit()
 
-            for drive_id, drive in carconnectivity_vehicle.drives.drives.items():
-                drive_db: Optional[Drive] = session.query(Drive).filter(Drive.vin == vin, Drive.drive_id == drive_id).first()
-                if drive_db is None:
-                    drive_db = Drive(vin=vin, drive_id=drive_id)
-                    try:
-                        session.add(drive_db)
-                        session.commit()
-                        LOG.debug('Added new drive %s for vehicle %s to database', drive_id, vin)
-                        drive_db.connect(database_plugin, session_factory, drive)
-                    except IntegrityError as err:
-                        session.rollback()
-                        LOG.error('IntegrityError while adding drive %s for vehicle %s to database, likely due to concurrent addition: %s', drive_id, vin,
-                                  err)
-                        database_plugin.healthy._set_value(value=False)  # pylint: disable=protected-access
-                    except DatabaseError as err:
-                        session.rollback()
-                        LOG.error('DatabaseError while adding drive %s for vehicle %s to database: %s', drive_id, vin, err)
-                        database_plugin.healthy._set_value(value=False)  # pylint: disable=protected-access
-                else:
-                    drive_db.connect(database_plugin, session_factory, drive)
-                    LOG.debug('Connecting drive %s for vehicle %s', drive_id, vin)
+            self._connect_pending_drives(session)
             state_agent: StateAgent = StateAgent(database_plugin, session_factory, self, carconnectivity_vehicle)
             self.agents.append(state_agent)
             LOG.debug("Adding StateAgent to vehicle %s", vin)
@@ -166,4 +153,52 @@ class Vehicle(Base):
 
             self.ensure_dynamic_agents(database_plugin=database_plugin, session_factory=session_factory,
                                        carconnectivity_vehicle=carconnectivity_vehicle)
+
+        # Drives can appear after connect(): some connectors add the electric drive
+        # only while mapping their first dataset (e.g. vw_eu_data_act promotes the
+        # vehicle to ElectricVehicle and creates its ElectricDrive after the vehicle
+        # was added to the garage). Keep watching the vehicle and connect drives
+        # that show up later; the length check keeps the common case cheap.
+        carconnectivity_vehicle.add_observer(self.__on_vehicle_update, Observable.ObserverEvent.UPDATED)
         session_factory.remove()
+
+    def __on_vehicle_update(self, element: object, flags: Observable.ObserverEvent) -> None:
+        del element, flags
+        if len(self._connected_drives) >= len(self._carconnectivity_vehicle.drives.drives):
+            return
+        with self._drive_connect_lock:
+            if len(self._connected_drives) >= len(self._carconnectivity_vehicle.drives.drives):
+                return
+            with self._session_factory() as session:
+                self._connect_pending_drives(session)
+            self._session_factory.remove()
+
+    def _connect_pending_drives(self, session: Session) -> None:
+        """Connect drives that exist on the CarConnectivity vehicle but have no database agent yet."""
+        vin: str = self.vin
+        for drive_id, drive in list(self._carconnectivity_vehicle.drives.drives.items()):
+            if drive_id in self._connected_drives:
+                continue
+            drive_db: Optional[Drive] = session.query(Drive).filter(Drive.vin == vin, Drive.drive_id == drive_id).first()
+            if drive_db is None:
+                drive_db = Drive(vin=vin, drive_id=drive_id)
+                try:
+                    session.add(drive_db)
+                    session.commit()
+                    LOG.debug('Added new drive %s for vehicle %s to database', drive_id, vin)
+                    drive_db.connect(self._database_plugin, self._session_factory, drive)
+                except IntegrityError as err:
+                    session.rollback()
+                    LOG.error('IntegrityError while adding drive %s for vehicle %s to database, likely due to concurrent addition: %s', drive_id, vin,
+                              err)
+                    self._database_plugin.healthy._set_value(value=False)  # pylint: disable=protected-access
+                    continue
+                except DatabaseError as err:
+                    session.rollback()
+                    LOG.error('DatabaseError while adding drive %s for vehicle %s to database: %s', drive_id, vin, err)
+                    self._database_plugin.healthy._set_value(value=False)  # pylint: disable=protected-access
+                    continue
+            else:
+                drive_db.connect(self._database_plugin, self._session_factory, drive)
+                LOG.debug('Connecting drive %s for vehicle %s', drive_id, vin)
+            self._connected_drives.add(drive_id)
